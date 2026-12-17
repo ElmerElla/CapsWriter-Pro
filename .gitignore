@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+build/
+dist/
+logs/
+*.spec
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# Local review notes and desktop captures
+/docs/reviews/
+/docs/reference/
+/docs/frames.html
+/docs/recording.html
+/docs/verification.md

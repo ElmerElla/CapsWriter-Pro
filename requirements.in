@@ -1,0 +1,16 @@
+PySide6-Essentials>=6.8,<6.11
+numpy>=2.2,<2.4
+onnxruntime
+sentencepiece
+sounddevice
+soxr
+websockets==16.0
+pywin32
+psutil
+pyinstaller
+webrtcvad-wheels
+comtypes
+opencc-python-reimplemented
+rapidfuzz
+regex
+pypinyin
