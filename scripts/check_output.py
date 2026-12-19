@@ -239,6 +239,7 @@ if __name__ == "__main__":
     ui = automation()
     widget = QWidget()
     x = App.__new__(App)
+    x.timer = Mock()
     QObject.__init__(x)
     x.state = ClientState()
     x.configure(Settings())

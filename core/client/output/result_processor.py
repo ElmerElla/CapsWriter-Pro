@@ -4,6 +4,7 @@ import re
 from ctypes import wintypes as w
 
 import comtypes.client
+import numpy as np
 import psutil
 import win32api
 import win32clipboard as cb
@@ -311,21 +312,24 @@ class Input(c.Structure):
     _fields_ = [("kind", w.DWORD), ("key", Key)]
 
 
+INPUT_DTYPE = np.dtype(Input)
+
+
 def keys_busy():
     return any(win32api.GetAsyncKeyState(k) & 0x8000 for k in (16, 17, 18, 91, 92, 86))
 
 
 def type_unicode(text):
-    # KEYEVENTF_UNICODE expects UTF-16 units including surrogate pairs.
-    data = text.encode("utf-16-le")
-    units = (c.c_uint16 * (len(data) // 2)).from_buffer_copy(data)
-    events = (Input * (2 * len(units)))(
-        *(
-            Input(1, Key(0, ch, flags, 0, 0x43575052))
-            for ch in units
-            for flags in (4, 6)
-        )
-    )
+    # Each UTF-16 unit (including each surrogate) has one down/up pair.
+    # Fill the actual zeroed INPUT array, keeping ctypes' native alignment.
+    units = np.frombuffer(text.encode("utf-16-le"), dtype="<u2")
+    events = (Input * (2 * len(units)))()
+    pairs = np.frombuffer(events, dtype=INPUT_DTYPE).reshape(-1, 2)
+    pairs["kind"] = 1
+    keys = pairs["key"]
+    keys["scan"] = units[:, None]
+    keys["flags"] = (4, 6)
+    keys["extra"] = 0x43575052
     return events
 
 

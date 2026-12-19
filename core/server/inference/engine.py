@@ -1,8 +1,6 @@
 import time
-import json
-from pathlib import Path
+from dataclasses import replace
 import numpy as np
-import onnxruntime as ort
 import sentencepiece as spm
 from typing import List
 from .audio import NumPyMelExtractor
@@ -11,6 +9,24 @@ from .decoder import SenseVoiceDecoder
 from .integrator import ResultIntegrator
 from .radar import HotwordRadar
 from .schema import ASREngineConfig, TranscriptionResult, Timings, RecognitionResult
+
+
+def _cut_at_char(tokens, indices, offset, *, keep_left):
+    """Cut at an exact character boundary, even for a multi-character piece."""
+    for idx in indices:
+        token = tokens[idx]
+        if offset < len(token.text):
+            if keep_left:
+                left = tokens[:idx]
+                if offset:
+                    left.append(replace(token, text=token.text[:offset]))
+                return left
+            if not offset:
+                return tokens[idx:]
+            return [replace(token, text=token.text[offset:]), *tokens[idx + 1:]]
+        offset -= len(token.text)
+    raise ValueError("Overlap cut outside matched text")
+
 
 class SenseVoiceInference:
     """
@@ -149,8 +165,10 @@ class SenseVoiceInference:
         """
         基于 SequenceMatcher 的结果拼接算法
         """
-        if not results_list: return None
-        if len(results_list) == 1: return results_list[0]
+        if not results_list:
+            return None
+        if len(results_list) == 1:
+            return results_list[0]
         
         import difflib
         
@@ -158,8 +176,9 @@ class SenseVoiceInference:
         
         for i in range(1, len(results_list)):
             new_res = results_list[i].results
-            if not new_res: continue
-            if not merged_results:
+            if not new_res:
+                continue
+            if not merged_results or not overlap_sec:
                 merged_results.extend(new_res)
                 continue
             
@@ -180,26 +199,14 @@ class SenseVoiceInference:
             match = sm.find_longest_match(0, len(prev_overlap_text), 0, len(new_overlap_text))
             
             if match.size >= 1:
-                # 找到 prev 的截断位置
-                char_count = 0
-                prev_cut_idx = prev_overlap_indices[-1] + 1
-                for idx in prev_overlap_indices:
-                    char_count += len(merged_results[idx].text)
-                    if char_count > match.a + match.size // 2: # 在匹配中点截断
-                        prev_cut_idx = idx
-                        break
-                
-                # 找到 new 的起始位置
-                char_count = 0
-                new_start_idx = 0
-                for idx in new_overlap_indices:
-                    char_count += len(new_res[idx].text)
-                    if char_count > match.b + match.size // 2:
-                        new_start_idx = idx + 1
-                        break
-                
-                # 执行拼接
-                merged_results = merged_results[:prev_cut_idx] + new_res[new_start_idx:]
+                # Both cuts refer to the same character, which belongs to the
+                # right side. The two chunks can tokenize the match differently.
+                mid = match.size // 2
+                merged_results = _cut_at_char(
+                    merged_results, prev_overlap_indices, match.a + mid, keep_left=True
+                ) + _cut_at_char(
+                    new_res, new_overlap_indices, match.b + mid, keep_left=False
+                )
             else:
                 # 兜底：基于时间戳硬拼接
                 last_t = merged_results[-1].start

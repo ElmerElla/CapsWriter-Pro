@@ -29,6 +29,7 @@ class SessionTests(TestCase):
             "core.client.app.psutil.Process"
         ).start().return_value.name.return_value = "ChatGPT.exe"
         x.overlay = Mock()
+        x.timer = Mock()
         x.audio = Mock()
         x.show_status = Mock()
         x.hooks = keys.Hooks.__new__(keys.Hooks)
@@ -268,6 +269,35 @@ class SessionTests(TestCase):
         self.stage.assert_not_called()
         self.x.clip.copy_result.assert_not_called()
         self.assertIsNone(self.x.state.task)
+
+    def test_busy_clipboard_retry_cannot_pass_deadline(self):
+        x = self.x
+        x.clip.copy_result.side_effect = [OSError("busy"), True]
+        self.result()
+        x.target_until = 0
+        self.read(None)
+        self.assertEqual(x.state.phase, "copying")
+        x.retry_at = 0
+        x.state.released -= 15
+        x.tick()
+        x.clip.copy_result.assert_called_once()
+        x.show_status.assert_called_with("写入超时")
+        self.assertIsNone(x.state.task)
+
+    def test_poll_until_clipboard_restored_and_restart_on_press(self):
+        x = self.x
+        self.result()
+        for _ in range(3):
+            self.read(A)
+        self.send.assert_called_once()
+        x.tick()
+        x.timer.stop.assert_not_called()
+        x.restore_at = 0
+        x.clip.restore.side_effect = lambda: setattr(x.clip, "saved", None)
+        x.tick()
+        x.timer.stop.assert_called_once()
+        x.key("down", time.monotonic())
+        x.timer.start.assert_called_once()
 
     @patch("core.client.app.background")
     def test_restart_after_escape(self, background):

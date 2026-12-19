@@ -33,6 +33,8 @@ from .shortcut_button import ShortcutButton
 
 
 class Panel(QWidget):
+    _ready = False
+
     def __init__(self, app):
         super().__init__()
         self.app = app
@@ -705,8 +707,17 @@ class Panel(QWidget):
             self.app.retry()
         self.refresh()
 
+    def status_changed(self):
+        # Dictation changes only the label. A full refresh also reads the
+        # entire hotword editor and decrypts both model descriptions.
+        if self.app.ready and self._ready:
+            self.status.setText("●  " + self.app.status.text())
+        else:
+            self.refresh()
+
     def refresh(self):
         a = self.app
+        self._ready = a.ready
         self.status.setText("●  " + a.status.text())
         self.status.setStyleSheet("color:#086454" if a.ready else "color:#87591a")
         self.pause.setText("暂停听写" if a.ready else "恢复听写")

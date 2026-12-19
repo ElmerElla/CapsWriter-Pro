@@ -9,6 +9,7 @@ import win32file
 from core import catalog, models, online, probe
 from core.settings import Settings
 from core.startup import MAX_OPTIONS, WIRE
+from core.voice import FRAME, MIN_RMS, MIN_VOICED, below_speech_floor
 
 
 def infer(engine, samples, options):
@@ -110,18 +111,24 @@ def speech(samples):
     import numpy as np
     import webrtcvad
 
+    if below_speech_floor(samples):
+        return False
+
+    frames = samples[: len(samples) // FRAME * FRAME].reshape(-1, FRAME)
     vad = webrtcvad.Vad(2)
-    frames = samples[: len(samples) // 320 * 320].reshape(-1, 320)
     voiced = 0
-    for frame in frames:
-        pcm = (np.clip(frame, -1, 1) * 32767).astype("<i2")
-        if (
-            vad.is_speech(pcm.tobytes(), 16000)
-            and np.dot(frame, frame) > 320 * 0.002**2
-        ):
-            voiced += 1
-            if voiced >= 6:
-                return True
+    energy_floor = FRAME * MIN_RMS**2
+    for start in range(0, len(frames), 32):
+        batch = frames[start : start + 32]
+        pcm = (np.clip(batch, -1, 1) * 32767).astype("<i2")
+        for frame, data in zip(batch, pcm):
+            if (
+                vad.is_speech(data.tobytes(), 16000)
+                and np.dot(frame, frame) > energy_floor
+            ):
+                voiced += 1
+                if voiced >= MIN_VOICED:
+                    return True
     return False
 
 
@@ -131,7 +138,10 @@ def recognize(engine, request, options):
     from core.protocol import RecognitionMessage
 
     start = time.time()
-    samples = np.frombuffer(base64.b64decode(request.data, validate=True), dtype="<f4")
+    pcm = request.data
+    if isinstance(pcm, str):
+        pcm = base64.b64decode(pcm, validate=True)
+    samples = np.frombuffer(pcm, dtype="<f4")
     text = error = ""
     if speech(samples):
         if online.is_online(options.model):
@@ -197,7 +207,7 @@ def run():
         options = Settings(**values).validate(False)
         import numpy as np
         from websockets.sync.server import serve
-        from core.protocol import AudioMessage
+        from core.protocol import PCM_PROTOCOL, AudioMessage
 
         if online.is_online(options.model):
             stage = "online"
@@ -221,7 +231,7 @@ def run():
             return
         ws.send("ready")
         for data in ws:
-            request = AudioMessage.from_dict(json.loads(data))
+            request = AudioMessage.from_wire(data)
             if request.is_final and request.source == "mic":
                 ws.send(recognize(engine, request, options).to_json())
             del data, request
@@ -232,6 +242,9 @@ def run():
             "127.0.0.1",
             options.port,
             compression=None,
+            select_subprotocol=lambda ws, offered: (
+                PCM_PROTOCOL if PCM_PROTOCOL in offered else None
+            ),
             max_size=128 << 20,
             origins=[None],
             close_timeout=1,

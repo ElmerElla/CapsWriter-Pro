@@ -7,9 +7,13 @@
 """
 
 from __future__ import annotations
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field, asdict, replace
 from typing import List, Literal
+import base64
 import json
+
+
+PCM_PROTOCOL = "capswriter.f32.v1"
 
 
 @dataclass
@@ -20,7 +24,7 @@ class AudioMessage:
     Attributes:
         task_id: 任务唯一标识
         source: 音频来源 ('mic' 麦克风 或 'file' 文件)
-        data: Base64 编码的音频数据 (float32, 16kHz, mono)
+        data: 单声道 16 kHz 小端 float32，旧版 JSON 使用 Base64
         is_final: 是否为当前任务的最后一个数据包
         time_start: 录音/音频开始时间戳
         seg_duration: 分段时长（秒）
@@ -28,7 +32,7 @@ class AudioMessage:
     """
     task_id: str
     source: Literal['mic', 'file']
-    data: str                    # base64 编码的音频
+    data: str | memoryview
     is_final: bool
     time_start: float
     seg_duration: float = 15.0
@@ -39,7 +43,31 @@ class AudioMessage:
 
     def to_json(self) -> str:
         """序列化为 JSON 字符串"""
+        if isinstance(self.data, memoryview):
+            return replace(self, data=base64.b64encode(self.data).decode("ascii")).to_json()
         return json.dumps(asdict(self), ensure_ascii=False)
+
+    def to_binary(self) -> bytes:
+        """One WebSocket message. JSON escapes newlines inside all strings."""
+        if not isinstance(self.data, memoryview) or self.data.nbytes % 4:
+            raise ValueError("Expected float32 PCM")
+        header = replace(self, data="").to_json().encode()
+        # Align the zero-copy float32 view for NumPy and native recognizers.
+        padding = b" " * ((-len(header) - 1) % 4)
+        return b"".join((header, padding, b"\n", self.data))
+
+    @classmethod
+    def from_wire(cls, payload: str | bytes) -> AudioMessage:
+        if isinstance(payload, str):
+            return cls.from_dict(json.loads(payload))
+        offset = payload.index(b"\n") + 1
+        if (len(payload) - offset) % 4:
+            raise ValueError("Incomplete float32 sample")
+        header = json.loads(payload[:offset])
+        if header["data"] != "":
+            raise ValueError("Unexpected audio in header")
+        header["data"] = memoryview(payload)[offset:]
+        return cls.from_dict(header)
     
     @classmethod
     def from_dict(cls, data: dict) -> AudioMessage:

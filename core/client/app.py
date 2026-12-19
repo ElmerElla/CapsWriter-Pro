@@ -22,7 +22,7 @@ from core.shortcut import Shortcut
 
 from . import keys
 from .audio.stream import AudioStreamManager, devices
-from .output.processing import process
+from .output.processing import process, warm_up
 from .output.result_processor import (
     CHAT_APPS,
     Clipboard,
@@ -109,12 +109,16 @@ class App(QObject):
         background(self.reader)
         self.timer = QTimer(self, timerType=Qt.PreciseTimer)
         self.timer.timeout.connect(self.tick)
-        self.timer.start(16)
+        self.timer.setInterval(16)
         self.health = QTimer(self)
         self.health.timeout.connect(self.monitor)
         self.health.start(1500)
         self.attempts = 0
         self.retry()
+        if self.service and (
+            (self.options.hot and self.options.words) or self.options.traditional
+        ):
+            background(warm_up, self.options)
 
     def configure(self, options):
         self.options = options
@@ -386,7 +390,7 @@ class App(QObject):
             logger.info("%s", msg)
         self.status.setText(msg)
         if self.panel is not None:
-            self.panel.refresh()
+            self.panel.status_changed()
         self.tray.setToolTip("CapsWriter Pro · " + msg)
 
     def request(self, service, task, *args):
@@ -607,6 +611,7 @@ class App(QObject):
                     self.finish("正在处理上一条")
                     return
                 self.audio.begin()
+                self.timer.start()
                 self.hooks.active = True
                 self.tap_target = foreground()
                 self.pending = False
@@ -660,6 +665,8 @@ class App(QObject):
             except Exception:
                 self.show_status("剪贴板恢复中")
         if not s.task:
+            if self.clip.saved is None:
+                self.timer.stop()
             return
         if s.phase == "copying":
             if now >= self.retry_at:
@@ -752,6 +759,8 @@ class App(QObject):
         self.copy_result()
 
     def copy_result(self):
+        if self.write_expired():
+            return
         try:
             if self.clip.copy_result(self.output_text):
                 self.finish("未写入，已复制到剪贴板")

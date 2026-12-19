@@ -19,11 +19,7 @@ class HotwordRadar:
     def __init__(self, hotwords, tokenizer):
         self.tokenizer = tokenizer
         
-        # 1. 预计算全量词表的小写映射
-        self.vocab_lower = []
-        for i in range(tokenizer.get_piece_size()):
-            piece = tokenizer.id_to_piece(i)
-            self.vocab_lower.append(piece.lower().replace('\u2581', '').strip())
+        self.vocab_lower = None
         
         # 2. 初始化热词
         self.update_hotwords(hotwords)
@@ -38,7 +34,8 @@ class HotwordRadar:
         for idx, sw in enumerate(self.search_hotwords):
             clean = re.sub(r'\s+', '', sw).lower()
             self.hotword_lower_strings.append(clean)
-            if not clean: continue
+            if not clean:
+                continue
             
             # 插入 Trie
             node = self.trie
@@ -48,6 +45,12 @@ class HotwordRadar:
                 node = node.children[char]
             node.word_indices.append(idx)
 
+        if self.trie.children and self.vocab_lower is None:
+            self.vocab_lower = [
+                self.tokenizer.id_to_piece(i).lower().replace('\u2581', '').strip()
+                for i in range(self.tokenizer.get_piece_size())
+            ]
+
     def scan(self, full_ids, full_probs, top_k=5, blank_id=0, max_lookahead=15, verbose=False):
         """
         [Trie 树加速版] 高性能热词扫描
@@ -55,6 +58,8 @@ class HotwordRadar:
         - topk_probs: (T, 100) 原始模型输出
         - top_k: 雷达实际搜索的深度
         """
+        if not self.trie.children:
+            return []
         t_scan_start = time.perf_counter()
         
         # 内部下放 Top-K 切片逻辑
@@ -79,7 +84,8 @@ class HotwordRadar:
             for k in range(K):
                 tid = int(full_ids[t, k])
                 tc = self.vocab_lower[tid]
-                if not tc or tc in seen_tokens: continue
+                if not tc or tc in seen_tokens:
+                    continue
                 seen_tokens.add(tc)
                 
                 # 如果 Token 首字符在 Trie 根部，启动批量 DFS
@@ -114,7 +120,8 @@ class HotwordRadar:
 
         t_scan_total = (time.perf_counter() - t_scan_start) * 1000
 
-        if verbose: print(f"[Radar Profile] 扫描总耗时: {t_scan_total:.3f} ms")
+        if verbose:
+            print(f"[Radar Profile] 扫描总耗时: {t_scan_total:.3f} ms")
 
         return self._post_process(hits, top1_indices, blank_id)
 
@@ -130,7 +137,8 @@ class HotwordRadar:
         # 定义内部递归
         def search(f_prev, node):
             state = (f_prev, id(node))
-            if state in memo: return memo[state]
+            if state in memo:
+                return memo[state]
             
             # 使用字典存储：word_idx -> 该节点往后能找到的最佳完成路径
             # 这样对于同一个 Trie 节点，同样的词只需要保留概率最高的一个分支
@@ -158,7 +166,8 @@ class HotwordRadar:
                 
                 for k in range(K):
                     tc = self.vocab_lower[topk_ids[f, k]]
-                    if not tc: continue
+                    if not tc:
+                        continue
                     
                     temp_node = node
                     match_ok = True
@@ -210,7 +219,8 @@ class HotwordRadar:
 
 
     def _post_process(self, hits, top1_indices, blank_id):
-        if not hits: return []
+        if not hits:
+            return []
         
         # 1. 基础过滤与质量评估
         filtered = []
@@ -226,7 +236,8 @@ class HotwordRadar:
                 h["b_greedy"] = b_greedy
                 filtered.append(h)
         
-        if not filtered: return []
+        if not filtered:
+            return []
         
         # 2. 排序与多维优先级覆盖去重
         filtered.sort(key=lambda x: x["start_frame"])

@@ -1,4 +1,3 @@
-import base64
 import json
 import queue
 import secrets
@@ -14,9 +13,10 @@ import win32job
 from websockets.sync.client import connect
 
 from core import online
+from core.protocol import PCM_PROTOCOL, AudioMessage, RecognitionMessage
 from core.settings import Settings
 from core.startup import ERRORS, MAX_OPTIONS, TIMEOUT, WIRE
-from core.protocol import AudioMessage, RecognitionMessage
+from core.voice import below_speech_floor
 
 
 class Service:
@@ -102,6 +102,7 @@ class Service:
                 f"ws://127.0.0.1:{self.port}",
                 proxy=None,
                 compression=None,
+                subprotocols=[PCM_PROTOCOL],
                 open_timeout=min(4, remaining()),
                 close_timeout=1,
             )
@@ -117,24 +118,37 @@ class Service:
 
     def transcribe(self, task, blocks, rate, *, deadline):
         import numpy as np
-        import soxr
 
+        if time.monotonic() >= deadline:
+            raise TimeoutError
         if self.online and sum(map(len, blocks)) * 32000 > rate * (
             online.MAX_BYTES - 44
         ):
             raise online.Error("size")
-        samples = soxr.resample(np.concatenate(blocks), rate, 16000)
+        samples = blocks[0] if len(blocks) == 1 else np.concatenate(blocks)
+        if rate != 16000:
+            import soxr
+
+            samples = soxr.resample(samples, rate, 16000)
+        samples = np.ascontiguousarray(samples, dtype="<f4")
+        binary = self.ws.subprotocol == PCM_PROTOCOL
+        if binary and below_speech_floor(samples):
+            if time.monotonic() >= deadline:
+                raise TimeoutError
+            return ""
         request = AudioMessage(
             task,
             "mic",
-            base64.b64encode(samples.tobytes()).decode(),
+            memoryview(samples),
             True,
             time.time(),
             deadline=deadline,
         )
+        payload = request.to_binary() if binary else request.to_json()
         if time.monotonic() >= deadline:
             raise TimeoutError
-        self.ws.send(request.to_json())
+        self.ws.send(payload)
+        del payload, request, samples
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
