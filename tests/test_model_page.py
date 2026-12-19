@@ -501,6 +501,56 @@ class PageTests(TestCase):
         self.assertFalse(self.page.configure.isEnabled())
         self.assertFalse(self.page.delete.isEnabled())
 
+    def test_change_download_location_between_ordinary_folders(self):
+        from core import catalog
+
+        folder = self.original / "models"
+        current = self.external(folder / "SenseVoice-Small" / "Sensevoice-Small-ONNX")
+        self.app.options = replace(self.saved, model=str(current))
+        self.panel.populate(self.app.options)
+        self.wait()
+        page = self.page
+        with (
+            patch("core.settings.offline_root", return_value=self.original),
+            patch.object(
+                QFileDialog, "getExistingDirectory", return_value=folder.as_posix()
+            ) as pick,
+        ):
+            self.click_confirmation(page.change, "确认更改")
+            self.assertEqual(catalog.root(), models.ROOT)
+            for target in (
+                folder,
+                self.original / "test",
+                self.original / "语音 2" / "下载",
+            ):
+                target.mkdir(parents=True, exist_ok=True)
+                pick.return_value = target.as_posix()
+                self.click_confirmation(page.change, "确认更改", accept=True)
+                self.wait()
+                self.assertEqual(catalog.root(), target)
+                self.assertEqual(page.root.text(), str(target))
+                self.assertEqual(page.open.toolTip(), str(target))
+                self.assertIn("可用", page.space_left.text())
+                self.assertIn("已更新", self.panel.note.text())
+                self.assertIn("当前使用", page.local_state.text())
+                self.assertEqual(self.panel.options().model, str(current))
+                with patch.object(page, "begin_job") as job:
+                    page.download_pack("P")
+                    job.assert_called_once_with(None, "P", target)
+            self.assertEqual(list(folder.iterdir()), [current.parent])
+
+            pick.return_value = str(current)
+            self.click_confirmation(page.change, "确认更改", accept=True)
+            self.wait()
+            self.assertIn("原版", self.panel.note.text())
+            self.assertEqual(catalog.root(), target)
+            self.assertEqual(page.root.text(), str(target))
+            self.click_confirmation(page.reset, "确认更改", accept=True)
+            self.wait()
+            self.assertEqual(catalog.root(), models.ROOT)
+            self.assertEqual(page.root.text(), str(models.ROOT))
+            self.assertFalse(models.ROOT.exists())
+
     def test_current_original_is_listed_once_without_a_pro_install(self):
         path = self.external(
             self.original / "models" / "SenseVoice-Small" / "Sensevoice-Small-ONNX"

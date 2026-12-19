@@ -928,8 +928,12 @@ class ModelPage(QWidget):
         ):
             try:
                 catalog.remember(folder, True)
-            except (OSError, ValueError):
-                self.panel.message("目录不可用，请选择可写的本地目录")
+            except ValueError as exc:
+                self.panel.message(str(exc))
+            except OSError:
+                self.panel.message("无法保存下载位置，请检查目录权限和磁盘空间")
+            else:
+                self.panel.message("下载位置已更新，已有模型保留在原处")
             self.scan()
 
     def download_pack(self, kind):

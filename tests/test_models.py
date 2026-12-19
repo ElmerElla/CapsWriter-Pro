@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from core import models, probe
+from core import catalog, models, probe
 from core.client.model_dialog import discover
 from core.server.inference.decoder import SenseVoiceDecoder
 from core.server.worker import sample
@@ -148,6 +148,62 @@ class ModelTests(TestCase):
             models.uninstall(destination, ["openai:gpt-transcribe"])
             self.assertEqual(temporary.call_args.kwargs["dir"], self.root)
         self.assertEqual(list(models.ROOT.iterdir()), [])
+
+    def test_shared_offline_models_only_manages_new_pro_packages(self):
+        self.package()
+        original = self.root / "CapsWriter-Offline"
+        self.enterContext(patch("core.settings.offline_root", return_value=original))
+        shared = original / "models"
+        existing = shared / "SenseVoice-Small"
+        existing.mkdir(parents=True)
+        weight = existing / "model.onnx"
+        weight.write_bytes(b"original")
+        registered = original / "自定义模型"
+        catalog.register(catalog.selection(registered, "P"))
+        for path in (
+            self.root,
+            original,
+            existing,
+            existing / "nested",
+            registered / "nested",
+        ):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                catalog.remember(path, True)
+
+        catalog.remember(shared, True)
+        package = models.install(Mock(), lambda: False)
+        self.assertEqual(package, shared / models.NAME)
+        self.assertEqual(models.packages(), [package])
+        self.assertFalse(models.managed(existing, resolve=True))
+        with self.assertRaises(ValueError):
+            models.uninstall(existing, [])
+        catalog.remember(models.ROOT, True)
+        models.uninstall(package, [])
+        self.assertEqual(list(shared.iterdir()), [existing])
+        self.assertEqual(weight.read_bytes(), b"original")
+
+    def test_download_to_custom_offline_subfolders(self):
+        original = self.root / "CapsWriter-Offline"
+        self.enterContext(patch("core.settings.offline_root", return_value=original))
+        for folder in (
+            original / "test",
+            original / "中文 目录" / "new",
+            original / "models" / "backup",
+        ):
+            with self.subTest(folder=folder):
+                self.package()
+                folder.mkdir(parents=True)
+                keep = folder / "keep.txt"
+                keep.write_bytes(b"keep")
+                catalog.remember(folder, True)
+                package = models.install(Mock(), lambda: False)
+                self.assertEqual(package, folder / models.NAME)
+                self.assertTrue(models.owned(package))
+                with self.assertRaises(ValueError):
+                    catalog.remember(package / "nested", True)
+                models.uninstall(package, [])
+                self.assertEqual(list(folder.iterdir()), [keep])
+                self.assertEqual(keep.read_bytes(), b"keep")
 
     def test_name_collision_preserves_external_files(self):
         destination = models.target()

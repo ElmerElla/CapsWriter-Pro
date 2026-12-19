@@ -57,7 +57,7 @@ def offline_root():
 BASE = offline_root()
 DEFAULT_MODEL = os.environ.get("CAPSWRITER_MODEL", "")
 if not Path(DEFAULT_MODEL).is_absolute():
-    DEFAULT_MODEL = str(BASE / "models" / "SenseVoice-Small" / "Sensevoice-Small-ONNX")
+    DEFAULT_MODEL = str(BASE / models.OFFLINE_MODEL)
 LANGUAGES = {
     "auto": "自动识别",
     "zh": "普通话",

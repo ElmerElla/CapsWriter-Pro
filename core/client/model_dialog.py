@@ -102,7 +102,7 @@ def _sources(saved, selected, paths, automatic=()):
 
 
 def _automatic():
-    original = offline_root() / "models" / "SenseVoice-Small" / "Sensevoice-Small-ONNX"
+    original = offline_root() / models.OFFLINE_MODEL
     entries = [(original, "原版" if original.exists() else None)]
     entries.extend((p, "Pro 安装") for p in models.packages())
     return entries

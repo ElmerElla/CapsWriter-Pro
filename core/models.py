@@ -38,6 +38,7 @@ PREFIX = "Sensevoice-Small-ONNX/"
 INSTALLED = sum(size for size, _ in FILES.values())
 NEEDED = INSTALLED + ARCHIVE[0] + 16 * 1024**2
 NAME = "SenseVoice Small"
+OFFLINE_MODEL = Path("models") / "SenseVoice-Small" / "Sensevoice-Small-ONNX"
 HOME = Path(os.environ["LOCALAPPDATA"]) / "CapsWriterPro"
 ROOT = HOME / "models"
 LIST = HOME / "models.json"
@@ -250,8 +251,11 @@ def _check_root(root):
             raise ValueError(UNSAFE)
     original = offline_root().resolve()
     actual = root.resolve()
-    if actual.is_relative_to(original) or original.is_relative_to(actual):
-        raise ValueError(UNSAFE)
+    if original.is_relative_to(actual):
+        raise ValueError("不能选择原版安装目录或其上级目录，请选择独立的子文件夹")
+    # Protect the bundled model, not unrelated download folders beside it.
+    if actual.is_relative_to(original / OFFLINE_MODEL.parent):
+        raise ValueError("不能下载到原版模型内部，请选择其他文件夹")
 
 
 def available(folder=None):
