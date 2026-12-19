@@ -22,6 +22,7 @@ import sounddevice as sd
 from PySide6.QtWidgets import QApplication
 from core.client.output.result_processor import automation, snapshot, Input, Key
 from core.settings import Settings
+from core.startup import TIMEOUT
 from scripts.bench import samples
 
 
@@ -82,7 +83,9 @@ if __name__ == "__main__" and "--editor" in sys.argv:
     sys.exit()
 
 user = c.windll.user32
-exe = Path("dist/CapsWriterPro/CapsWriterPro.exe").resolve()
+exe = Path(
+    os.environ.get("CAPSWRITER_TEST_EXE", "dist/CapsWriterPro/CapsWriterPro.exe")
+).resolve()
 
 
 def wait(fn, timeout=12):
@@ -182,17 +185,46 @@ def run(root):
         time.sleep(0.2)
         print([n for n, r in entries() if "录入" in n or "冲突" in n], flush=True)
 
+    def events():
+        if proc.poll() is not None:
+            raise RuntimeError("client exited")
+        return log.read_text("utf8").splitlines() if log.exists() else []
+
     def ready():
-        return (
-            log.exists() and "已就绪" in log.read_text("utf8").strip().split("\n")[-1]
-        )
+        lines = events()
+        if any("启动超时" in line or "启动失败" in line for line in lines):
+            raise RuntimeError(lines[-1])
+        return any(" READY " in line for line in lines)
+
+    def submit(expected):
+        before = config.read_bytes()
+        offset = len(events())
+        click("保存并应用")
+
+        def outcome():
+            receipts = [
+                line.split(" APPLY ")[1]
+                for line in events()[offset:]
+                if " APPLY " in line
+            ]
+            if not receipts or not receipts[0].endswith(" BEGIN"):
+                return
+            serial = receipts[0].split()[0]
+            for receipt in receipts[1:]:
+                number, status = receipt.split()
+                if number == serial and status != "BEGIN":
+                    return status
+
+        result = wait(outcome, TIMEOUT * 2 + 30)
+        if result != "COMMITTED":
+            assert config.read_bytes() == before
+        assert result == expected, result
 
     def save(codes, name):
         record(codes)
         screenshot(name)
-        click("保存并应用")
-        wait(lambda: json.loads(config.read_text("utf8"))["key"] == name, 3)
-        wait(ready, 30)
+        submit("COMMITTED")
+        assert json.loads(config.read_text("utf8"))["key"] == name
         print("saved", name, flush=True)
 
     def read():
@@ -240,7 +272,7 @@ def run(root):
         time.sleep(0.4)
 
     try:
-        wait(ready, 30)
+        wait(ready, TIMEOUT + 15)
         candidate = wait(lambda: gui.FindWindow(None, "CapsWriter Pro · 控制面板"))
         assert win32process.GetWindowThreadProcessId(candidate)[1] == proc.pid
         panel = candidate
@@ -251,7 +283,7 @@ def run(root):
             record([162, 160, 134])
             screenshot("conflict")
             assert any("冲突" in n and "F23" in n for n, r in entries())
-            click("保存并应用")
+            submit("REJECTED")
             assert json.loads(config.read_text("utf8"))["key"] == "caps_lock"
             assert any("冲突" in n for n, r in entries())
         finally:

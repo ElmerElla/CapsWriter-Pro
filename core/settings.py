@@ -6,7 +6,40 @@ from pathlib import Path
 
 import regex
 
+from core import models, online, catalog, profiles
 from core.shortcut import Shortcut
+
+RESTART = (
+    "device",
+    "key",
+    "model",
+    "enabled",
+    "itn",
+    "language",
+    "port",
+    "segment",
+    "overlap",
+    "top_k",
+    "server_words",
+)
+ORDINARY = (
+    "hold",
+    "placement",
+    "motion",
+    "log_level",
+    "hot",
+    "hot_thresh",
+    "hot_rule",
+    "words",
+    "replacements",
+    "trash_punc",
+    "trash_punc_thresh",
+    "trash_punc_apps",
+    "paste",
+    "paste_apps",
+    "format_spell",
+    "traditional",
+)
 
 STORE = Path(os.environ["LOCALAPPDATA"]) / "CapsWriterPro" / "settings.json"
 
@@ -22,10 +55,9 @@ def offline_root():
 
 
 BASE = offline_root()
-DEFAULT_MODEL = os.environ.get(
-    "CAPSWRITER_MODEL",
-    str(BASE / "models" / "SenseVoice-Small" / "Sensevoice-Small-ONNX"),
-)
+DEFAULT_MODEL = os.environ.get("CAPSWRITER_MODEL", "")
+if not Path(DEFAULT_MODEL).is_absolute():
+    DEFAULT_MODEL = str(BASE / "models" / "SenseVoice-Small" / "Sensevoice-Small-ONNX")
 LANGUAGES = {
     "auto": "自动识别",
     "zh": "普通话",
@@ -63,6 +95,7 @@ class Settings:
     language: str = "auto"
     itn: bool = True
     model: str = DEFAULT_MODEL
+    enabled: bool = True
     top_k: int = 8
     segment: int = 40
     overlap: int = 5
@@ -98,25 +131,30 @@ class Settings:
             or self.log_level not in ("INFO", "WARNING", "ERROR")
         ):
             raise ValueError("不支持的选项")
+        # Only the original SenseVoice engine consumes the stored overlap.
+        kind = (
+            catalog.parts(self.model)[1]
+            if self.model and not online.is_online(self.model)
+            else None
+        )
         if not (
             100 <= self.hold <= 2000
             and 1 <= self.top_k <= 100
             and 5 <= self.segment <= 120
-            and 0 <= self.overlap < self.segment
+            and 0 <= self.overlap < (self.segment if kind == "F" else 120)
             and 0 <= self.port <= 65535
             and 0.5 <= self.hot_thresh <= 1
             and 0 <= self.trash_punc_thresh <= 999
         ):
             raise ValueError("数值越界，重叠时间须短于分段")
         list(rules(self.replacements))
-        if model:
-            for name in (
-                "SenseVoice-Encoder.fp16.onnx",
-                "SenseVoice-CTC.fp16.onnx",
-                "tokenizer.bpe.model",
-            ):
-                if not (Path(self.model) / name).is_file():
-                    raise ValueError("模型目录缺少 " + name)
+        if self.model.startswith("cloud:"):
+            profiles.file_for(self.model)
+        if model and self.enabled:
+            if online.is_online(self.model):
+                online.validate(self.model)
+            else:
+                models.validate(self.model)
         return self
 
     @classmethod
@@ -126,16 +164,48 @@ class Settings:
         except (OSError, TypeError, ValueError):
             return cls()
 
+    def changed_service(self, other):
+        return any(getattr(self, k) != getattr(other, k) for k in RESTART)
+
     def save(self, path=STORE):
         self.validate()
-        path.parent.mkdir(exist_ok=True, parents=True)
-        import tempfile
+        self._save_validated(path)
 
-        with tempfile.NamedTemporaryFile(
-            "w", encoding="utf8", dir=path.parent, delete=False
-        ) as temp:
-            temp.write(json.dumps(asdict(self), ensure_ascii=False, indent=2))
-        Path(temp.name).replace(path)
+    def _save_validated(self, path=STORE):
+        """Persist this immutable snapshot after validate() has succeeded."""
+        models.atomic_json(path, asdict(self))
+
+    def save_ordinary(self, draft, path=STORE):
+        updated = replace(self, **{k: getattr(draft, k) for k in ORDINARY}).validate(
+            False
+        )
+        models.atomic_json(path, asdict(updated))
+        return updated
+
+    def export(self, path):
+        self.validate(False)
+        target = path.resolve()
+        if (
+            target.is_relative_to(profiles.directory().resolve())
+            or target == catalog.registry().resolve()
+            or any(
+                target.is_relative_to(Path(catalog.path(p)).resolve())
+                for p in (*catalog.locations()["items"], *models.read_list()[0])
+            )
+            or target
+            in (STORE.resolve(), models.LIST.resolve(), online.CONFIG.resolve())
+            or ":" in target.name
+            or target.is_relative_to(offline_root().resolve())
+            or models.managed(path.absolute(), resolve=True)
+            or (
+                self.model
+                and not online.is_online(self.model)
+                and target.is_relative_to(Path(catalog.path(self.model)).resolve())
+            )
+            or target.name.casefold() in {name.casefold() for name in models.FILES}
+        ):
+            raise ValueError("请另选配置和模型目录外的文件")
+        models.atomic_json(path, asdict(self))
 
     def import_legacy(self, root):
         # Never execute imported Python or commands from a legacy installation.

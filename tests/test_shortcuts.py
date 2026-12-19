@@ -128,7 +128,7 @@ class ShortcutTests(TestCase):
                     "SenseVoice-CTC.fp16.onnx",
                     "tokenizer.bpe.model",
                 ):
-                    (Path(tmp) / f).touch()
+                    (Path(tmp) / f).write_bytes(b"fixture")
                 options.save(path)
                 self.assertEqual(Settings.load(path), options)
         for name in ("ctrl", "ctrl+ctrl+a", "a+b", "esc", "ctrl+"):
@@ -158,12 +158,18 @@ class ShortcutTests(TestCase):
         with patch.dict(os.environ, QT_QPA_PLATFORM="offscreen"):
             qt = QApplication.instance() or QApplication([])
         app = Mock(ready=False, service=None, options=Settings(), inflight=False)
+        app.phase = app.note = ""
+        app.serial = 0
+        app.draft = None
+        app.paused = app.closing = False
+        app.busy.return_value = False
+        app.conclude.side_effect = lambda message, result: panel.message(message)
         app.state.task = None
         app.state.held = False
         app.tray.icon.return_value = QIcon()
         app.status.text.return_value = "已暂停"
-        app.apply_settings.side_effect = lambda options: App.apply_settings(
-            app, options
+        app.apply_settings.side_effect = lambda options, **kw: App.apply_settings(
+            app, options, **kw
         )
         panel = Panel(app)
         panel.show()

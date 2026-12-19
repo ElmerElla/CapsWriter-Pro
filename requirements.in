@@ -14,3 +14,4 @@ opencc-python-reimplemented
 rapidfuzz
 regex
 pypinyin
+sherpa-onnx==2.0.4

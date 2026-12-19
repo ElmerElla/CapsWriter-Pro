@@ -1,0 +1,21 @@
+CapsWriter Pro · offline speech self-test · v1
+Original test phrases synthesized locally with eSpeak NG (formant voices,
+@echogarden/espeak-ng-emscripten 0.3.5, rate 155). No MBROLA, third-party
+recordings, synthesizer code or voice data are distributed. Only synthesized
+audio is included. Resampled with soxr to 16 kHz, signed 16-bit LE, mono.
+Output permission: eSpeak author Jonathan Duddington, 2009-07-01
+https://sourceforge.net/p/espeak/discussion/538920/thread/c6944a60/
+https://github.com/espeak-ng/espeak-ng/blob/master/COPYING (section 2)
+
+auto / zh (cmn): 大家好，这是语音测试。
+en (en-us): Hello, this is a voice test.
+yue: 大家好，今日天氣好好。
+ja: こんにちは、てすとです。
+ko: 안녕하세요 음성 테스트입니다.
+
+Optional download only: SenseVoice Small, FunASR / FunAudioLLM, Alibaba Group.
+Model and tokenizer: https://huggingface.co/FunAudioLLM/SenseVoiceSmall
+FunASR Model Open Source License Agreement v1.1
+https://github.com/modelscope/FunASR/blob/main/MODEL_LICENSE
+ONNX FP16 archive provided by HaujetZhao / CapsWriter-Offline:
+https://github.com/HaujetZhao/CapsWriter-Offline/releases/tag/models

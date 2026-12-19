@@ -5,13 +5,17 @@ import subprocess
 import time
 from pathlib import Path
 
+from core.startup import TIMEOUT
+
 import pefile
 import psutil
 import win32api
 import win32gui
 import win32process
 
-exe = Path("dist/CapsWriterPro/CapsWriterPro.exe").resolve()
+exe = Path(
+    os.environ.get("CAPSWRITER_TEST_EXE", "dist/CapsWriterPro/CapsWriterPro.exe")
+).resolve()
 log = Path(os.environ["LOCALAPPDATA"]) / "CapsWriterPro/status.log"
 
 
@@ -40,9 +44,11 @@ def cycle(index):
                 if log.exists()
                 else ""
             )
+            if "启动超时" in data or "启动失败" in data:
+                raise RuntimeError(data)
             if "已就绪" in data:
                 break
-            if time.monotonic() - t > 30:
+            if time.monotonic() - t > TIMEOUT + 15:
                 raise TimeoutError(data)
             time.sleep(0.016)
         trays = [r for r in windows(proc.pid) if "TrayIconMessage" in r[1]]

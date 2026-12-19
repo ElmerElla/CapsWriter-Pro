@@ -15,11 +15,13 @@ from PySide6.QtCore import QObject, QPoint, Qt, QTimer, Signal
 from PySide6.QtGui import QCursor, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
+from core import online, probe, catalog
 from core.settings import Settings
+from core.startup import TIMEOUT
 from core.shortcut import Shortcut
 
 from . import keys
-from .audio.stream import AudioStreamManager
+from .audio.stream import AudioStreamManager, devices
 from .output.processing import process
 from .output.result_processor import (
     CHAT_APPS,
@@ -75,12 +77,18 @@ def background(fn, *args):
 
 class App(QObject):
     event = Signal(object, str, object)
+    upload_cancel = None
     retry_at = None
+    closing = False
 
     def __init__(self):
         super().__init__()
         self.state = ClientState()
         self.panel = None
+        self.draft = None
+        self.phase = self.note = ""
+        self.serial = 0
+        self.closing = self.paused = False
         self.configure(Settings.load())
         self.audio = self.hooks = self.service = None
         self.ready = self.inflight = False
@@ -92,7 +100,7 @@ class App(QObject):
         self.status.setEnabled(False)
         self.menu.addAction("控制面板", self.open_panel)
         self.tray.activated.connect(self.activated)
-        self.menu.addAction("重试", self.retry)
+        self.retry_action = self.menu.addAction("重试", self.retry)
         self.menu.addAction("全部退出", QApplication.quit)
         self.tray.setContextMenu(self.menu)
         self.tray.show()
@@ -114,29 +122,247 @@ class App(QObject):
         self.shortcut = Shortcut.parse(options.key)
         logger.setLevel(options.log_level)
 
-    def apply_settings(self, options):
-        if self.state.task or self.state.held or self.inflight:
-            raise ValueError("请等本次听写结束后再保存")
-        keys.check(Shortcut.parse(options.key))
-        options.save()
-        restart = any(
-            getattr(options, k) != getattr(self.options, k)
-            for k in (
-                "device",
-                "key",
-                "model",
-                "itn",
-                "language",
-                "port",
-                "segment",
-                "overlap",
-                "top_k",
-                "server_words",
-            )
+    def busy(self):
+        return bool(
+            self.state.task
+            or self.state.held
+            or self.inflight
+            or self.clip.saved is not None
         )
-        self.configure(options)
-        if restart and self.status.text() != "已暂停":
-            self.retry()
+
+    def conclude(self, message, result):
+        logger.info("APPLY %s %s", self.serial, result)
+        self.phase = ""
+        self.retry_action.setEnabled(True)
+        self.note = message
+        if self.panel:
+            self.panel.applied(result)
+
+    def apply_settings(self, options, ordinary=False, force=False):
+        if self.phase or self.closing:
+            return
+        self.serial += 1
+        logger.info("APPLY %s BEGIN", self.serial)
+        self.draft = options
+        try:
+            if self.busy():
+                raise ValueError("请等本次听写结束后再保存")
+            if self.service and not self.ready:
+                if ordinary or options.model == self.options.model:
+                    raise ValueError("请等启动结束后再保存")
+                # A replacement can supersede a stalled cold start. Its late
+                # replies are ignored by the service identity check in receive.
+                if not self.stop():
+                    raise ValueError("旧识别进程未退出，请重试")
+            changed = self.options.changed_service(options)
+            if ordinary or not (changed or force):
+                self.configure(self.options.save_ordinary(options))
+                pending = ordinary and changed
+                if not pending:
+                    self.draft = None
+                self.conclude(
+                    "普通设置已保存，服务参数仍待应用" if pending else "设置已保存",
+                    "PARTIAL" if pending else "COMMITTED",
+                )
+                return
+            options.validate(False)
+            if not options.enabled or not options.model:
+                if options.model != self.options.model or self.options.enabled:
+                    raise ValueError("请在模型列表确认停用或取消选用")
+                options._save_validated()
+                self.configure(options)
+                self.draft = None
+                self.conclude("已保存，未启用听写", "COMMITTED")
+                return
+            if not self.paused:
+                keys.check(Shortcut.parse(options.key))
+            self.phase = "checking"
+            self.note = "正在检查模型，验证期间听写将短暂停用"
+            self.retry_action.setEnabled(False)
+            if self.panel:
+                self.panel.refresh()
+            background(
+                self.preflight,
+                self.serial,
+                options,
+                self.options.language
+                if self.ready and not online.is_online(self.options.model)
+                else None,
+            )
+        except ValueError as exc:
+            self.conclude(str(exc), "REJECTED")
+        except OSError:
+            self.conclude("保存失败，请检查目录权限", "REJECTED")
+
+    def preflight(self, serial, options, old_language):
+        error = ""
+        try:
+            options.validate()
+            if not online.is_online(options.model):
+                probe.read(options.language)
+                if old_language:
+                    probe.read(old_language)
+        except ValueError as exc:
+            error = str(exc)
+        except Exception:
+            error = "无法检查模型目录"
+        if not self.closing:
+            self.event.emit(serial, "preflight", error)
+
+    def preflight_finished(self, error):
+        if not error and self.busy():
+            error = "听写已开始，请稍后再应用"
+        if not error and not self.paused:
+            try:
+                if conflict():
+                    error = "请先退出原版 CapsWriter，再重试"
+                elif self.draft.device and self.draft.device not in devices():
+                    error = "所选麦克风未连接"
+            except Exception:
+                error = "无法检查麦克风或服务冲突"
+        if error:
+            self.conclude(error, "REJECTED")
+            return
+        self.was_ready = self.ready
+        self.phase = "candidate"
+        self.note = "正在验证待应用设置…"
+        self.start()
+
+    def pause(self):
+        if not self.phase:
+            self.paused = True
+            self.stop("已暂停")
+
+    def deactivate(self, clear):
+        from dataclasses import replace
+
+        if self.busy() or self.phase or self.closing:
+            return False
+        old = self.options
+        new = replace(old, model="" if clear else old.model, enabled=False)
+        was_ready = self.ready
+        if not self.stop("正在停止"):
+            self.show_status("停止失败，请重试")
+            return False
+        try:
+            new._save_validated()
+        except OSError:
+            if was_ready:
+                self.retry()
+            self.note = "保存失败，保留原选择"
+            return False
+        self.configure(new)
+        self.paused = False
+        self.show_status("未选用模型" if clear else "模型已停用")
+        return True
+
+    def retry(self):
+        if self.phase or self.closing:
+            return
+        if not self.options.enabled or not self.options.model:
+            self.show_status("模型已停用" if self.options.model else "未选用模型")
+            return
+        self.paused = False
+        self.attempts = 0
+        self.start()
+
+    def start(self):
+        if not self.stop():
+            self.start_failed("旧识别进程未退出", blocked=True)
+            return
+        options = self.draft if self.phase == "candidate" else self.options
+        self.launch = options
+        try:
+            if not self.paused:
+                if conflict():
+                    raise ValueError("请先退出原版 CapsWriter，再重试")
+                keys.check(Shortcut.parse(options.key))
+            self.show_status("正在准备模型")
+            self.boot = time.monotonic()
+            self.service = Service(options)
+            if self.panel:
+                self.panel.refresh()
+            background(
+                self.request, self.service, None, options, self.phase == "candidate"
+            )
+        except ValueError as exc:
+            self.start_failed(str(exc))
+        except Exception:
+            self.start_failed("服务启动失败，请重试")
+
+    def start_failed(self, reason, blocked=False):
+        if self.closing:
+            return
+        if not blocked:
+            blocked = not self.stop("已暂停" if self.paused else reason)
+        if blocked:
+            reason = "无法确认识别进程退出，请全部退出后重试"
+            self.show_status(reason)
+        if self.phase == "candidate":
+            self.failure = reason
+            if self.was_ready and not blocked:
+                self.phase = "recover"
+                self.note = reason + "，正在恢复原模型…"
+                self.start()
+            else:
+                self.conclude(reason + "。本次设置未保存", "FAILED")
+        elif self.phase == "recover":
+            self.conclude(self.failure + "。原模型恢复失败：" + reason, "UNRECOVERED")
+        elif self.phase == "checking":
+            self.conclude(reason, "REJECTED")
+
+    def prepared(self):
+        options = self.launch
+        candidate = self.phase == "candidate"
+        message = "服务启动失败"
+        try:
+            if time.monotonic() >= self.boot + TIMEOUT:
+                raise TimeoutError
+            if self.paused:
+                message = "验证进程未退出"
+                if not self.stop("已暂停"):
+                    self.start_failed(message, blocked=True)
+                    return
+            else:
+                message = "请先退出原版 CapsWriter，再重试"
+                if conflict():
+                    raise RuntimeError
+                shortcut = Shortcut.parse(options.key)
+                message = "快捷键不可用，请检查冲突"
+                keys.check(shortcut)
+                message = "麦克风不可用，请重试"
+                self.audio = AudioStreamManager(options.device)
+                message = "快捷键不可用，请重试"
+                self.hooks = keys.Hooks(self.key, shortcut)
+                message = "服务启动时退出"
+                if self.service.process.poll() is not None:
+                    raise RuntimeError
+            if time.monotonic() >= self.boot + TIMEOUT:
+                raise TimeoutError
+            if candidate:
+                message = "保存失败，请检查模型与配置目录"
+                options._save_validated()
+        except TimeoutError:
+            self.start_failed("服务启动超时")
+            return
+        except Exception:
+            self.start_failed(message)
+            return
+
+        if candidate:
+            self.configure(options)
+            self.draft = None
+            self.attempts = 0
+        if not self.paused:
+            self.ready = True
+            logger.info("READY %d ms", 1000 * (time.monotonic() - self.boot))
+            self.show_status("已就绪")
+        if candidate:
+            self.conclude(
+                "设置已应用，听写已暂停" if self.paused else "设置已应用", "COMMITTED"
+            )
+        elif self.phase == "recover":
+            self.conclude(self.failure + "。已恢复原模型，本次设置未保存", "RESTORED")
 
     def activated(self, reason):
         if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
@@ -145,6 +371,8 @@ class App(QObject):
     def open_panel(self):
         if self.panel is None:
             self.panel = Panel(self)
+        if not self.ready and not self.service and not self.paused:
+            self.panel.nav.setCurrentRow(1)
         self.panel.showNormal()
         self.panel.raise_()
         self.panel.activateWindow()
@@ -161,41 +389,57 @@ class App(QObject):
             self.panel.refresh()
         self.tray.setToolTip("CapsWriter Pro · " + msg)
 
-    def retry(self):
-        self.attempts = 0
-        self.start()
-
-    def start(self):
-        self.stop()
-        if conflict():
-            self.show_status("请先退出原版 CapsWriter，再重试")
-            return
-        try:
-            keys.check(self.shortcut)
-        except ValueError as exc:
-            self.show_status(str(exc))
-            return
-        self.show_status("正在准备模型")
-        self.boot = time.monotonic()
-        try:
-            self.service = Service()
-            if self.panel is not None:
-                self.panel.refresh()
-            background(self.request, self.service, None)
-        except Exception:
-            self.stop("服务启动失败，请重试")
-
     def request(self, service, task, *args):
         try:
             if task is None:
-                service.start()
-                self.event.emit(service, "ready", None)
+                try:
+                    options, candidate = args
+                    if not candidate:
+                        if not online.is_online(options.model) and (
+                            not options.model
+                            or not Path(catalog.path(options.model)).is_dir()
+                        ):
+                            raise ValueError("未找到模型，请打开控制面板下载或导入")
+                        options.validate()
+                        if not online.is_online(options.model):
+                            probe.read(options.language)
+                    if self.closing or service is not self.service:
+                        return
+                    service.start()
+                    if candidate:
+                        # The directory can disappear while the engine is loading.
+                        # Only this same frozen snapshot may reach prepared().
+                        options.validate()
+                except Exception as exc:
+                    message = (
+                        str(exc)
+                        if isinstance(exc, ValueError)
+                        else "服务启动超时"
+                        if isinstance(exc, TimeoutError)
+                        else "服务握手失败"
+                    )
+                    if not self.closing and service is self.service:
+                        self.event.emit(service, "boot_error", message)
+                    return
+                if not self.closing and service is self.service:
+                    self.event.emit(service, "ready", None)
             else:
                 # Drain a cancelled exchange before reusing its WebSocket.
                 with service.request_lock:
                     if task != self.state.task or service is not self.service:
                         return
-                    text = service.transcribe(task, *args, deadline=self.state.released + 15)
+                    try:
+                        text = service.transcribe(
+                            task, *args, deadline=self.state.released + 15
+                        )
+                    except online.Error as exc:
+                        self.event.emit(service, "online_error", (task, str(exc)))
+                        return
+                    except TimeoutError:
+                        if not online.is_online(self.options.model):
+                            raise
+                        self.event.emit(service, "online_error", (task, "识别超时"))
+                        return
                 if task != self.state.task:
                     return
                 try:
@@ -233,17 +477,22 @@ class App(QObject):
     def monitor(self):
         if not self.service:
             return
-        if self.service.process.poll() is not None or (
-            not self.ready and time.monotonic() - self.boot > 60
-        ):
+        if not self.ready:
+            if time.monotonic() >= self.boot + TIMEOUT:
+                self.start_failed("服务启动超时")
+            return
+        if self.service.process.poll() is not None:
             self.failed()
-        elif self.ready:
+        else:
             if conflict():
                 self.stop("请先退出原版 CapsWriter，再重试")
             elif not self.audio.stream.active:
                 self.stop("麦克风已断开，请重试")
 
     def failed(self):
+        if self.phase:
+            self.start_failed("原服务异常，请重试")
+            return
         restart = self.ready and self.attempts < 1
         self.stop("服务异常，请检查模型并重试")
         if restart:
@@ -252,6 +501,12 @@ class App(QObject):
 
     def receive(self, source, kind, data):
         s = self.state
+        if self.closing:
+            return
+        if kind == "preflight":
+            if source == self.serial and self.phase == "checking":
+                self.preflight_finished(data)
+            return
         if kind == "snapshot":
             if source != s.task or s.phase != "checking" or not self.pending:
                 return
@@ -268,7 +523,7 @@ class App(QObject):
                 not data
                 or data[0] != self.native
                 or (s.target and data != s.target)
-                or time.monotonic() - self.checked > 1
+                or time.monotonic() - self.snapshot_started > 1
             ):
                 self.fallback("输入目标已变化或无法确认")
             elif s.target is None:
@@ -282,27 +537,19 @@ class App(QObject):
         if kind == "failed":
             if data is None or (data == s.task and s.phase == "waiting"):
                 self.failed()
-        elif kind == "ready":
-            if conflict():
-                self.stop("请先退出原版 CapsWriter，再重试")
-                return
-            try:
-                keys.check(self.shortcut)
-            except ValueError as exc:
-                self.stop(str(exc))
-                return
-            try:
-                self.audio = AudioStreamManager(self.options.device)
-                self.hooks = keys.Hooks(self.key, self.shortcut)
-                self.ready = True
-                logger.info("READY %d ms", 1000 * (time.monotonic() - self.boot))
-                self.show_status("已就绪")
-            except Exception:
-                self.stop("麦克风或热键不可用，请重试")
+        elif kind == "boot_error" and not self.ready:
+            self.start_failed(data)
+        elif kind == "ready" and not self.ready:
+            self.prepared()
         elif kind == "bad_text":
             if s.task == data and s.phase == "waiting":
                 self.inflight = False
                 self.finish("文字处理失败，请检查热词和规则")
+        elif kind == "online_error":
+            task, message = data
+            if task == s.task and s.phase == "waiting":
+                self.inflight = False
+                self.finish(message)
         elif kind == "result":
             task, text = data
             if s.accept(task, text, time.monotonic()):
@@ -326,10 +573,12 @@ class App(QObject):
     def check(self):
         if self.state.phase == "checking" and not self.pending:
             self.pending = True
-            self.checked = time.monotonic()
+            self.snapshot_started = time.monotonic()
             self.checks.put(self.state.task)
 
     def key(self, kind, event):
+        if not self.ready:
+            return
         s = self.state
         if kind == "cancel":
             if event != "Esc" and s.phase in ("pressed", "listening", "waiting"):
@@ -377,6 +626,12 @@ class App(QObject):
                 if not blocks:
                     self.finish("未收到音频")
                     return
+                if online.is_online(self.options.model):
+                    try:
+                        self.upload_cancel = online.cancellation(s.task)
+                    except Exception:
+                        self.finish("无法准备在线识别，请重试")
+                        return
                 if not self.overlay.isVisible():
                     self.display()
                 self.overlay.wait()
@@ -414,10 +669,12 @@ class App(QObject):
         elif s.phase == "checking" and foreground() != self.native:
             self.fallback("输入目标已变化")
         elif s.phase == "waiting" and now - s.released >= 15:
+            if online.is_online(self.options.model):
+                self.inflight = False
             self.finish("识别超时")
             if self.inflight:
                 self.failed()
-        elif self.pending and now - self.checked > 1:
+        elif self.pending and now - self.snapshot_started > 1:
             self.fallback("输入目标无法确认")
         elif self.retry_at is not None and now >= self.retry_at:
             self.retry_at = None
@@ -507,6 +764,10 @@ class App(QObject):
                 self.finish("写入失败，剪贴板不可用")
 
     def finish(self, msg="已就绪"):
+        if self.upload_cancel is not None:
+            win32event.SetEvent(self.upload_cancel)
+            self.upload_cancel.Close()
+            self.upload_cancel = None
         if self.audio:
             self.audio.end()
         if self.hooks:
@@ -530,11 +791,20 @@ class App(QObject):
             item = getattr(self, attr)
             setattr(self, attr, None)
             if item:
-                item.close()
+                try:
+                    item.close()
+                except Exception:
+                    setattr(self, attr, item)
         if self.panel is not None:
             self.panel.refresh()
+        return self.service is None and self.audio is None and self.hooks is None
 
     def quit(self):
+        self.closing = True
+        self.health.stop()
+        self.timer.stop()
+        if self.panel:
+            self.panel.cancel_download()
         self.tray.hide()
         self.checks.put(None)
         self.stop()

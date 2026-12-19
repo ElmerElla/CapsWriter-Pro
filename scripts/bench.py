@@ -1,5 +1,6 @@
 """Local SAPI Chinese speech to warm worker. Never captures or pastes user text."""
 
+import os
 import statistics
 import sys
 import time
@@ -9,7 +10,9 @@ from unittest.mock import patch
 import numpy as np
 from win32com.client import Dispatch
 
+from core import online
 from core.client.service import Service
+from core.settings import Settings
 
 
 def samples():
@@ -43,15 +46,24 @@ def samples():
         yield np.pad(audio, (0, max(0, 48000 - len(audio))))
 
 
-def service():
+def service(options=None):
+    options = options or Settings.load()
+    if online.is_online(options.model):
+        raise ValueError("性能测试仅支持本地模型")
     if "--exe" in sys.argv:
-        exe = str(Path("dist/CapsWriterPro/CapsWriterPro.exe").resolve())
+        exe = str(
+            Path(
+                os.environ.get(
+                    "CAPSWRITER_TEST_EXE", "dist/CapsWriterPro/CapsWriterPro.exe"
+                )
+            ).resolve()
+        )
         with (
             patch.object(sys, "frozen", True, create=True),
             patch.object(sys, "executable", exe),
         ):
-            return Service()
-    return Service()
+            return Service(options)
+    return Service(options)
 
 
 if __name__ == "__main__":
@@ -60,11 +72,18 @@ if __name__ == "__main__":
     try:
         worker.start()
         print("ready_ms", round((time.monotonic() - t) * 1000))
-        assert not worker.transcribe("silence", [np.zeros(48000, dtype="f")], 16000)
+        assert not worker.transcribe(
+            "silence",
+            [np.zeros(48000, dtype="f")],
+            16000,
+            deadline=time.monotonic() + 15,
+        )
         ms = []
         for i, audio in enumerate(samples()):
             t = time.monotonic()
-            result = worker.transcribe(str(i), [audio], 16000)
+            result = worker.transcribe(
+                str(i), [audio], 16000, deadline=time.monotonic() + 15
+            )
             ms.append(round(1000 * (time.monotonic() - t)))
             print(i + 1, round(len(audio) / 16000, 2), ms[-1], len(result))
             assert result

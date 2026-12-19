@@ -15,6 +15,7 @@ B = A[:-1] + ((5,),)
 class SessionTests(TestCase):
     def setUp(self):
         x = self.x = App.__new__(App)
+        x.ready = True
         x.state = ClientState()
         x.service = Mock()
         self.foreground = self.enterContext(

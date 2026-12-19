@@ -9,13 +9,16 @@ from PySide6.QtWidgets import QApplication
 
 from core.client import app as m
 from scripts.bench import service
+from core.startup import TIMEOUT
 
 
 def wait(cond):
     start = time.monotonic()
     while not cond():
         app.processEvents()
-        if time.monotonic() - start > 30:
+        if not panel.service:
+            raise RuntimeError(panel.status.text())
+        if time.monotonic() - start > TIMEOUT + 15:
             raise TimeoutError(panel.status.text())
         time.sleep(0.005)
 

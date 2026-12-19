@@ -78,7 +78,7 @@ class SettingsTests(TestCase):
                 "SenseVoice-CTC.fp16.onnx",
                 "tokenizer.bpe.model",
             ):
-                (path / file).touch()
+                (path / file).write_bytes(b"fixture")
             s = Settings(
                 model=root,
                 language="yue",

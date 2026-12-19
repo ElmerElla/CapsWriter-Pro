@@ -1,4 +1,5 @@
-from dataclasses import asdict
+import os
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from PySide6.QtCore import Qt
@@ -22,6 +23,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from core import models, online, catalog, profiles
+from .model_dialog import ModelDialog, confirm
+from .model_page import ModelPage
 from core.settings import BASE, LANGUAGES, LOCALES, Settings
 
 from .audio.stream import devices
@@ -33,10 +37,16 @@ class Panel(QWidget):
         super().__init__()
         self.app = app
         self.controls = {}
+        self.paths, self.bad_list = models.read_list()
+        self.list_dirty = False
+        self.relocated_to = self.retain = None
+        self.dialog = None
+        self.replacement = None
+        self.model_enabled = app.options.enabled
         self.setWindowTitle("CapsWriter Pro · 控制面板")
         self.setWindowIcon(app.tray.icon())
         self.setMinimumSize(720, 520)
-        self.resize(764, 552)
+        self.resize(862, 646)
         self.setStyleSheet("""
         QWidget{font:14px 'Microsoft YaHei UI';color:#1c2c39;background:#ffffff}
         QLabel,QCheckBox{background:transparent}
@@ -44,7 +54,7 @@ class Panel(QWidget):
         #muted{font-size:13px;color:#617286}
         #head{font-weight:bold;font-size:19px}
         #sidebar,QListWidget{background:#f2f6f7;border:none;border-radius:16px}
-        QListWidget::item{padding:11px 14px;margin:2px 0;border-radius:9px}
+        QListWidget::item{padding:6px 14px;margin:2px 0;border-radius:9px}
         QListWidget::item:selected{background:#d9eee9;color:#075e52;font-weight:bold}
         QPushButton,QComboBox,QSpinBox,QDoubleSpinBox,QLineEdit,QPlainTextEdit{background:white;border:1px solid #d5dfe4;border-radius:8px;padding:7px 9px}
         QPushButton{padding:8px 14px;font-weight:600}
@@ -52,6 +62,10 @@ class Panel(QWidget):
         QPushButton#save{background:#09695c;color:white;border:1px solid #09695c;padding:8px 24px}
         QPushButton#save:hover{background:#075349}
         QPushButton:disabled{color:#93a1aa}
+        QSpinBox:disabled,QDoubleSpinBox:disabled,QLineEdit:disabled,QPlainTextEdit:disabled,QComboBox:disabled{
+            background:#eef2f5;border-color:#e1e7eb;color:#687887
+        }
+        QCheckBox:disabled{color:#687887}
         QComboBox:focus,QLineEdit:focus,QPlainTextEdit:focus{border-color:#087e71}
         QTabWidget::pane{border:0} QTabBar::tab{padding:9px;background:#f1f4f5}
         QTabBar::tab:selected{background:#def1eb;color:#065d50}
@@ -67,6 +81,10 @@ class Panel(QWidget):
         top.addWidget(QLabel("CapsWriter Pro", objectName="title"))
         top.addStretch()
         self.status = QLabel()
+        self.status.setMinimumWidth(332)
+        self.status.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.status.setWordWrap(True)
+        self.status.setTextFormat(Qt.PlainText)
         top.addWidget(self.status)
         layout.addLayout(top)
         body = QHBoxLayout()
@@ -83,7 +101,7 @@ class Panel(QWidget):
         self.pause = QPushButton()
         self.pause.clicked.connect(self.toggle)
         left.addWidget(self.pause)
-        retry = QPushButton("重启服务")
+        self.retry = retry = QPushButton("重启服务")
         retry.clicked.connect(app.retry)
         left.addWidget(retry)
         body.addWidget(side)
@@ -111,24 +129,29 @@ class Panel(QWidget):
             {"system": "跟随系统", "normal": "完整动效", "reduced": "减少动效"},
         )
         self.hint("听写和识别期间可切换窗口。按 Esc 取消，短按保留原键功能。")
-        self.page("识别与模型", "SenseVoice Small   ·   本机 CPU 离线识别")
+        self.model_page = ModelPage(self)
+        self.stack.addWidget(self.model_page)
+        self.nav.addItem("模型管理")
+        self.model_state = self.page("识别设置", "")
+        self.model_state.setTextFormat(Qt.PlainText)
+        self.pending_model = QLabel()
+        self.pending_model.setTextFormat(Qt.PlainText)
+        self.pending_model.setWordWrap(True)
+        self.form.addRow(self.pending_model)
         self.combo("language", "识别语言", LANGUAGES)
         self.check("itn", "识别时规范化数字、日期等表达")
         self.number("top_k", "热词候选数", 1, 100)
         self.number("segment", "长语音分段", 5, 120, " 秒")
         self.number("overlap", "分段重叠", 0, 119, " 秒")
-        path = self.line("model", "模型目录")
-        browse = QPushButton("选择模型目录")
-        browse.clicked.connect(
-            lambda: path.setText(
-                QFileDialog.getExistingDirectory(self, "选择模型目录", path.text())
-                or path.text()
-            )
-        )
-        self.form.addRow("", browse)
-        self.page(
-            "文字与输出", "默认直接写入输入框。无法写入时，将结果复制到剪贴板。"
-        )
+        model = self.bind("model", QLineEdit(self))
+        model.hide()
+        self.recognition_hint = QLabel(objectName="muted")
+        self.recognition_hint.setWordWrap(True)
+        self.form.addRow(self.recognition_hint)
+        self.verify = QPushButton("重新验证并应用")
+        self.verify.clicked.connect(lambda: self.apply(force=True))
+        self.form.addRow("", self.verify)
+        self.page("文字与输出", "默认直接写入输入框。无法写入时，将结果复制到剪贴板。")
         self.check("paste", "所有应用均使用剪贴板粘贴")
         self.line("paste_apps", "强制粘贴应用", "用逗号分隔进程名，例如 app.exe")
         self.line("trash_punc", "删除末尾标点", "留空保留所有标点")
@@ -167,7 +190,13 @@ class Panel(QWidget):
             button.clicked.connect(lambda _, widget=editor: self.import_words(widget))
             col.addWidget(button, 0, Qt.AlignRight)
             tabs.addTab(pane, title)
-        self.page("服务与配置", "服务只监听本机。修改识别服务参数后，保存时自动重启。")
+            if field == "server_words":
+                self.model_words_hint = pane.findChild(QLabel)
+        self.page(
+            "服务与配置",
+            "服务监听本机端口。启用线上模型后，听写音频会发送给所选服务商。",
+        )
+        self.service_page = self.form.parentWidget()
         self.number("port", "本机端口", 0, 65535)
         self.controls["port"].setSpecialValueText("自动选择空闲端口")
         self.combo(
@@ -188,20 +217,58 @@ class Panel(QWidget):
             b.clicked.connect(handler)
             self.form.addRow("", b)
         bottom = QHBoxLayout()
-        reset = QPushButton("恢复默认")
+        self.reset = reset = QPushButton("恢复默认")
         reset.clicked.connect(
             lambda: self.populate(Settings(), "已载入默认值，保存后生效")
         )
         bottom.addWidget(reset)
         self.note = QLabel(objectName="muted")
-        self.note.setWordWrap(True)
         recorder.feedback.connect(self.message)
+        self.note.setTextFormat(Qt.PlainText)
+        self.note.setWordWrap(True)
         bottom.addWidget(self.note, 1)
-        save = QPushButton("保存并应用", objectName="save")
+        self.discard = QPushButton("放弃待应用更改")
+        self.discard.clicked.connect(self.confirm_discard)
+        bottom.addWidget(self.discard)
+        self.partial = QPushButton("仅保存普通设置")
+        self.partial.setToolTip(
+            "保留已配置的模型、设备、热键、端口、识别参数及模型热词"
+        )
+        self.partial.clicked.connect(lambda: self.apply(ordinary=True))
+        bottom.addWidget(self.partial)
+        self.save = save = QPushButton("保存并应用", objectName="save")
         save.clicked.connect(self.apply)
         bottom.addWidget(save)
         layout.addLayout(bottom)
         self.nav.setCurrentRow(0)
+        for field in (
+            "model",
+            "device",
+            "language",
+            "itn",
+            "top_k",
+            "segment",
+            "overlap",
+            "port",
+            "server_words",
+        ):
+            control = self.controls[field]
+            if isinstance(control, QComboBox):
+                control.currentIndexChanged.connect(self.show_partial)
+            elif isinstance(control, QCheckBox):
+                control.toggled.connect(self.show_partial)
+            elif isinstance(control, QSpinBox):
+                control.valueChanged.connect(self.show_partial)
+            else:
+                control.textChanged.connect(self.show_partial)
+        recorder.feedback.connect(self.show_partial)
+
+    def show_partial(self, *_):
+        self.partial.setVisible(
+            not self.app.phase
+            and not self.model_page.running
+            and self.options().changed_service(self.app.options)
+        )
 
     def page(self, name, description):
         page = QWidget()
@@ -214,12 +281,13 @@ class Panel(QWidget):
         self.form.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         self.form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
         self.form.addRow(QLabel(name, objectName="head"))
-        self.hint(description)
+        return self.hint(description)
 
     def hint(self, text):
         label = QLabel(text, objectName="muted")
         label.setWordWrap(True)
         self.form.addRow(label)
+        return label
 
     def bind(self, key, widget):
         widget.setObjectName(key)
@@ -250,7 +318,10 @@ class Panel(QWidget):
         return line
 
     def populate(self, options, note=""):
+        self.model_enabled = options.enabled
         for key, value in asdict(options).items():
+            if key == "enabled":
+                continue
             w = self.controls[key]
             if isinstance(w, QComboBox):
                 if w.findData(value) < 0:
@@ -266,6 +337,7 @@ class Panel(QWidget):
             else:
                 w.setValue(value)
         self.message(note)
+        self.refresh()
 
     def options(self):
         values = {}
@@ -280,7 +352,7 @@ class Panel(QWidget):
                 values[k] = w.text()
             else:
                 values[k] = w.value()
-        return Settings(**values)
+        return Settings(**values, enabled=self.model_enabled)
 
     def message(self, text):
         self.note.setStyleSheet(
@@ -288,17 +360,277 @@ class Panel(QWidget):
         )
         self.note.setText(text)
 
-    def apply(self):
+    def manage(self):
+        self.dialog = ModelDialog(self)
+        if self.dialog.exec():
+            path = self.dialog.selected
+            self.relocated_to = self.dialog.relocated_to
+            self.list_dirty |= self.paths != self.dialog.paths
+            self.paths = self.dialog.paths
+            self.choose_model(path, confirmed=True)
+        self.dialog.deleteLater()
+        self.dialog = None
+        if self.model_page.isVisible():
+            self.model_page.scan()
+        self.refresh()
+
+    def model_name(self, value):
+        if value == online.ID:
+            return online.NAME
+        if online.is_online(value):
+            try:
+                return profiles.load(value)["name"]
+            except ValueError:
+                return "线上配置缺失"
+        return catalog.title(value)
+
+    def model_info(self, value):
+        if value == online.ID:
+            return online.NAME + " · api.openai.com"
+        if online.is_online(value):
+            try:
+                data = profiles.load(value)
+                return (
+                    data["name"]
+                    + " · "
+                    + data["model"]
+                    + "\n"
+                    + data["url"]
+                    + "\n发送字段："
+                    + (
+                        ", ".join([*data["body"], *data["query"], *data["headers"]])
+                        if data["mode"] != "WAV"
+                        else "WAV 音频"
+                    )
+                )
+            except ValueError:
+                return "线上配置缺失"
+        return catalog.title(value) + "\n" + catalog.path(value)
+
+    def model_action(self, model, action):
+        a = self.app
+        old = a.options
+        pending = self.options().model
+        messages = {
+            "停用": "停止听写，保留选择。重启后仍停用。",
+            "取消选用": "停止使用并清空选择，保留文件和配置。",
+            "撤销": "仅撤销待应用的模型，不影响当前听写。",
+            "启用": "启用此模型。",
+        }
+        prompt = messages[action]
+        if action == "启用" and online.is_online(model):
+            prompt += "听写时上传音频和已配置的字段，可能计费。"
+        if not confirm(
+            self,
+            "确认" + ("取消选用" if action == "撤销" else action),
+            self.model_info(model) + "\n" + prompt,
+        ):
+            return
+        if (
+            a.options != old
+            or pending != self.options().model
+            or a.phase
+            or self.model_page.running
+        ):
+            return
+        if action == "撤销" and pending == model:
+            self.replacement = None
+            self.model_enabled = old.enabled
+            self.controls["model"].setText(old.model)
+            self.relocated_to = None
+            if a.draft:
+                a.draft = replace(self.options(), model=old.model, enabled=old.enabled)
+            self.message("已撤销待选模型")
+        elif old.model == model:
+            if a.busy() or a.service and not a.ready:
+                self.message("请等待本次听写或服务启动结束")
+                return
+            if action == "启用":
+                if pending != model:
+                    self.message("请先取消待选模型")
+                    return
+                self.enable_draft = self.options()
+                a.apply_settings(replace(old, enabled=True))
+                return
+            clear = action == "取消选用"
+            if (
+                clear
+                and Path(model).is_absolute()
+                and model not in self.paths
+                and not models.managed(model)
+                and Path(model)
+                != BASE / "models" / "SenseVoice-Small" / "Sensevoice-Small-ONNX"
+                and model != os.getenv("CAPSWRITER_MODEL")
+            ):
+                try:
+                    kept, _ = models.read_list()
+                    models.save_list(kept + [model])
+                    self.paths.append(model)
+                except (ValueError, OSError):
+                    self.message("无法保留原目录登记，已取消操作")
+                    return
+            if not a.deactivate(clear):
+                self.message(a.note or "停止失败，请重试")
+                return
+            if pending == old.model:
+                self.model_enabled = False
+                self.controls["model"].setText(a.options.model)
+                if a.draft:
+                    a.draft = self.options()
+            self.message("已取消选用" if clear else "模型已停用")
+        self.refresh()
+
+    def choose_model(self, model, confirmed=False):
+        if not model:
+            return
+        before = self.options().model
+        if not confirmed:
+            msg = self.model_info(model) + "\n点击「保存并应用」后，才会切换到此模型。"
+            if before != self.app.options.model:
+                msg += "\n将替换待选的 " + self.model_name(before)
+            if not confirm(self, "确认选用", msg):
+                return
+        if self.app.phase or self.model_page.running or before != self.options().model:
+            return
+        self.model_enabled = True
+        self.controls["model"].setText(model)
+        self.message(
+            "已选用，请保存并应用"
+            if model != self.app.options.model
+            else "已选回当前配置"
+        )
+        self.refresh()
+
+    def cancel_download(self):
+        self.model_page.job.cancelled.set()
+
+    def apply(self, ordinary=False, force=False):
+        if self.model_page.running or self.app.phase:
+            return
+        options = self.options()
+        cloud = online.is_online(options.model)
+        kind = catalog.parts(options.model)[1] if options.model and not cloud else ""
+        adjust_overlap = kind == "F" and options.overlap >= options.segment
+        language = options.language
+        if kind == "Z" and language not in ("auto", "zh"):
+            language = "zh"
+        elif (kind == "P" and language not in ("auto", "zh", "en")) or (
+            kind == "W" and language == "yue"
+        ):
+            language = "auto"
+        if not ordinary and (
+            adjust_overlap
+            or language != options.language
+            or options.model != self.app.options.model
+            or force
+            or options.enabled != self.app.options.enabled
+        ):
+            title = "启用线上识别" if cloud else "确认应用模型"
+            note = (
+                "当前："
+                + self.model_name(self.app.options.model)
+                + "\n应用："
+                + self.model_info(options.model)
+            )
+            if adjust_overlap:
+                note += (
+                    f"\n分段为 {options.segment} 秒，重叠为 {options.overlap} 秒。"
+                    "\n此模型要求重叠短于分段。确认后将重叠改为 1 秒，分段不变。"
+                    "\n也可取消后在「识别设置」手动调整。"
+                )
+            if language != options.language:
+                note += f"\n此模型不支持指定{LANGUAGES[options.language]}，确认后识别语言将改为{LANGUAGES[language]}。"
+            if cloud:
+                note += "\n听写时将上传音频和已配置的字段，可能计费。应用时不联网。"
+            if (
+                not confirm(self, title, note)
+                or self.options() != options
+                or self.app.phase
+            ):
+                self.message("已取消切换，当前模型未更改")
+                return
+            if adjust_overlap:
+                self.controls["overlap"].setValue(1)
+                options = replace(options, overlap=1)
+            if language != options.language:
+                control = self.controls["language"]
+                control.setCurrentIndex(control.findData(language))
+                options = replace(options, language=language)
+        if options == self.app.options and self.list_dirty and not force:
+            self.save_paths(False)
+            return
+        # Older releases persisted only the selected path. Stage it separately
+        # so a failed switch or "save list only" cannot commit the migration.
+        self.retain = None
+        previous = Path(self.app.options.model)
+        target = Path(options.model)
+        if (
+            not ordinary
+            and target != previous
+            and previous.is_absolute()
+            and previous not in map(Path, self.paths)
+            and previous != Path(os.getenv("CAPSWRITER_MODEL", ""))
+            and previous
+            != BASE / "models" / "SenseVoice-Small" / "Sensevoice-Small-ONNX"
+            and not models.managed(previous)
+            and not (self.relocated_to and target == Path(self.relocated_to))
+        ):
+            self.retain = str(previous)
+        self.app.apply_settings(options, ordinary=ordinary, force=force)
+
+    def save_paths(self, applied):
         try:
-            options = self.options()
-            if options.device and options.device not in devices():
-                raise ValueError("所选麦克风未连接")
-            self.app.apply_settings(options)
-            self.message("已保存，服务就绪后生效")
-        except ValueError as e:
-            self.message(str(e))
-        except OSError:
-            self.message("保存失败，请检查目录权限")
+            models.save_list(self.paths, [self.app.options.model])
+            self.list_dirty = self.bad_list = False
+            if not applied:
+                self.app.note = "列表已保存"
+        except (ValueError, OSError):
+            self.app.note = (
+                "设置已应用，" if applied else ""
+            ) + "列表未保存，请单独重试"
+        self.message(self.app.note)
+        self.refresh()
+
+    def applied(self, result):
+        if getattr(self, "enable_draft", None) is not None:
+            draft = self.enable_draft
+            self.enable_draft = None
+            self.app.draft = None
+            self.populate(
+                replace(draft, enabled=self.app.options.enabled), self.app.note
+            )
+            return
+        if result == "COMMITTED":
+            if self.replacement and self.app.options.model == self.replacement[1]:
+                try:
+                    catalog.register(self.replacement[0], True)
+                except (OSError, ValueError):
+                    self.app.note = "设置已应用，原位置登记未移除"
+                self.replacement = None
+            if self.retain:
+                self.paths.append(self.retain)
+                self.list_dirty = True
+            self.relocated_to = None
+            if self.list_dirty:
+                self.save_paths(True)
+        self.retain = None
+        self.message(self.app.note)
+        self.refresh()
+
+    def confirm_discard(self):
+        if self.options().model != self.app.options.model and not confirm(
+            self, "放弃更改", "撤销待选模型和其他未应用的修改？"
+        ):
+            return
+        self.abandon()
+
+    def abandon(self):
+        self.app.draft = None
+        self.relocated_to = self.retain = self.replacement = None
+        self.app.note = ""
+        self.paths, self.bad_list = models.read_list()
+        self.list_dirty = False
+        self.populate(self.app.options)
 
     def import_words(self, widget):
         path = QFileDialog.getOpenFileName(self, "导入词表", str(BASE), "文本 (*.txt)")[
@@ -350,18 +682,25 @@ class Panel(QWidget):
         )[0]
         if path:
             try:
-                self.options().save(Path(path))
+                self.options().export(Path(path))
                 self.message("已导出设置和词表")
             except (OSError, ValueError):
                 self.message("无法导出，请检查目录与参数")
 
     def showEvent(self, event):
-        self.populate(self.app.options)
-        self.refresh()
+        if not self.app.draft and not self.list_dirty:
+            self.relocated_to = None
+            self.paths, self.bad_list = models.read_list()
+        self.populate(self.app.draft or self.app.options, self.app.note)
+
+    def hideEvent(self, event):
+        if self.app.draft and not self.app.phase:
+            self.app.draft = self.options()
+        super().hideEvent(event)
 
     def toggle(self):
         if self.app.ready:
-            self.app.stop("已暂停")
+            self.app.pause()
         else:
             self.app.retry()
         self.refresh()
@@ -371,4 +710,63 @@ class Panel(QWidget):
         self.status.setText("●  " + a.status.text())
         self.status.setStyleSheet("color:#086454" if a.ready else "color:#87591a")
         self.pause.setText("暂停听写" if a.ready else "恢复听写")
-        self.pause.setEnabled(a.ready or a.service is None)
+        unlocked = not a.phase
+        self.stack.setEnabled(unlocked)
+        self.retry.setEnabled(unlocked and a.options.enabled and bool(a.options.model))
+        editable = unlocked and not self.model_page.running
+        self.save.setEnabled(editable)
+        self.reset.setEnabled(editable)
+        self.service_page.setEnabled(editable)
+        self.verify.setEnabled(editable)
+        self.pause.setEnabled(
+            unlocked
+            and a.options.enabled
+            and bool(a.options.model)
+            and (a.ready or a.service is None)
+        )
+        self.discard.setVisible(
+            editable
+            and bool(
+                a.draft
+                or self.list_dirty
+                or self.controls["model"].text() != a.options.model
+            )
+        )
+        self.show_partial()
+        if a.phase:
+            self.message(a.note)
+        self.model_page.refresh()
+        selected = self.controls["model"].text()
+        local = not online.is_online(selected)
+        kind = catalog.parts(selected)[1] if local else ""
+        for key in ("itn", "top_k", "segment", "overlap", "server_words"):
+            supported = local and (
+                kind == "F" or key == "itn" and kind == "S" or key == "segment"
+            )
+            control = self.controls[key]
+            control.setEnabled(supported)
+            if isinstance(control, QSpinBox):
+                control.setButtonSymbols(
+                    QSpinBox.UpDownArrows if supported else QSpinBox.NoButtons
+                )
+        self.model_words_hint.setText(
+            "每行一个词，建议使用较长的专有名称。"
+            if local
+            else "模型热词仅用于本地识别。线上模型可在配置中填写提示词。"
+        )
+        self.recognition_hint.setText(
+            "这些参数用于本地模型。分段重叠时间须短于每段时长。"
+            if kind == "F"
+            else "此模型不使用分段重叠。灰色参数不可编辑，已保留原值。"
+        )
+        current = "当前使用" if a.ready else ("已暂停" if a.paused else "未运行")
+        if not a.options.enabled:
+            current = "已停用" if a.options.model else "未启用"
+        active = self.model_name(a.options.model)
+        if online.is_online(a.options.model):
+            active += " · 听写时会上传音频"
+        self.model_state.setText(f"{current}   ·   {active}")
+        self.model_state.setToolTip(self.model_info(a.options.model))
+        self.pending_model.setText("待应用 · " + self.model_name(selected))
+        self.pending_model.setToolTip(self.model_info(selected))
+        self.pending_model.setVisible(selected != a.options.model)

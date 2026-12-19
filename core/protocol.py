@@ -8,7 +8,7 @@
 
 from __future__ import annotations
 from dataclasses import dataclass, field, asdict
-from typing import List, Literal, Optional
+from typing import List, Literal
 import json
 
 
@@ -35,6 +35,7 @@ class AudioMessage:
     seg_overlap: float = 2.0
     context: str = ''
     language: str = 'auto'
+    deadline: float = 0.0  # Shared Windows monotonic clock, measured from key release.
 
     def to_json(self) -> str:
         """序列化为 JSON 字符串"""
@@ -53,6 +54,7 @@ class AudioMessage:
             seg_overlap=data.get('seg_overlap', 2.0),
             context=data.get('context', ''),
             language=data.get('language', 'auto'),
+            deadline=data.get('deadline', 0.0),
         )
 
 
@@ -88,6 +90,7 @@ class RecognitionMessage:
     text_accu: str = ''
     tokens: List[str] = field(default_factory=list)
     timestamps: List[float] = field(default_factory=list)
+    error: str = ''
     
     def to_json(self) -> str:
         """序列化为 JSON 字符串"""
@@ -111,4 +114,5 @@ class RecognitionMessage:
             text_accu=data.get('text_accu', ''),
             tokens=data.get('tokens', []),
             timestamps=data.get('timestamps', []),
+            error=data.get('error', ''),
         )

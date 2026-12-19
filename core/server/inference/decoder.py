@@ -74,8 +74,15 @@ class SenseVoiceDecoder:
         end = (T_valid + prompt_len) if T_valid is not None else topk_indices.shape[1]
         
         # --- A. 提取雷达所需 Top-K 空间 ---
-        radar_indices = topk_indices[0, start:end, :].astype(np.int32)
-        radar_probs = np.exp(topk_log_probs[0, start:end, :].astype(np.float32))
+        if (topk_indices.ndim != 3 or topk_log_probs.shape != topk_indices.shape
+                or topk_indices.shape[0] != 1 or topk_indices.shape[1] < end
+                or topk_indices.shape[2] < top_k or topk_indices.dtype.kind not in "iu"):
+            raise ValueError("Invalid CTC shape")
+        used = topk_indices[0, start:end, :top_k]
+        if not used.size or used.min() < 0 or used.max() >= sp.get_piece_size():
+            raise ValueError("CTC vocabulary mismatch")
+        radar_indices = used.astype(np.int32)
+        radar_probs = np.exp(topk_log_probs[0, start:end, :top_k].astype(np.float32))
         top1_indices = radar_indices[:, 0]
         
         # --- B. 构造 Greedy 结果 (基于 Top-1) ---
